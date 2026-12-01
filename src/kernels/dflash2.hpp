@@ -130,12 +130,56 @@ void dflash2_topk_f32(const float* logits, int32_t* ids, float* scores, int64_t 
 // walk's temperature (1 for the argmax walk, the draft temperature for a
 // drawn one), clamped to [-30, 30] — the scheduled verify depth's input
 // (engine/verify_schedule.hpp), as the MTP draft pick's own probability is.
+//
+// A target whose head is capped (cap * tanh(x / cap), Inkling 2's 30) hands
+// the walk its uncapped logits, and the checkpoint names where the cap goes:
+// `unary_softcap` caps a candidate's own logit before the correction is
+// added, `score_softcap` the corrected score. Zero applies none. The argmax
+// walk is the same with or without `score_softcap`; a drawn step's masses and
+// every step's confidence follow it. `conf_bias` and `conf_slope` map the
+// confidence logit to the host's calibrated one, bias + slope * logit.
 void dflash2_selector_walk(const int32_t* ids, const float* unary, const float* hidden,
                            const uint16_t* pred_cb, const uint16_t* succ_cb, const int64_t* anchor,
                            int32_t* tokens, int steps, int k, int rank, cudaStream_t stream,
                            const int64_t* pos = nullptr, const SampleSpec* spec = nullptr,
                            DraftProposal* proposal = nullptr, DraftProposal* proposal_host = nullptr,
-                           float* conf = nullptr);
+                           float* conf = nullptr, float unary_softcap = 0.0f, float score_softcap = 0.0f,
+                           float conf_bias = 0.0f, float conf_slope = 1.0f);
+
+// The selector walk of up to kDflash2SelectorMaxSlots slots in two launches.
+// A step's score table does not depend on the walk, so every (slot, step)
+// table is computed in a block of its own and one block a slot then walks
+// its tables, where dflash2_selector_walk computes a table, walks a step
+// and goes on, a launch a slot. A slot's fields are that function's
+// arguments, and its tokens, confidences and proposals are that function's
+// bit for bit. A slot reads nothing of another slot.
+// `ws` is the launches' device scratch: dflash2_selector_ws_elems floats.
+constexpr int kDflash2SelectorMaxSlots = 8;
+struct Dflash2SelectorSlot {
+  const int32_t* ids = nullptr;      // [steps][k]
+  const float* unary = nullptr;      // [steps][k]
+  const float* hidden = nullptr;     // [steps][rank]
+  const int64_t* anchor = nullptr;
+  int32_t* tokens = nullptr;         // [steps]
+  const int64_t* pos = nullptr;      // [steps + 1], optional
+  const SampleSpec* spec = nullptr;  // optional
+  DraftProposal* proposal = nullptr;
+  DraftProposal* proposal_host = nullptr;
+  float* conf = nullptr;             // [steps], optional
+};
+struct Dflash2SelectorSlots {
+  Dflash2SelectorSlot s[kDflash2SelectorMaxSlots];
+};
+inline size_t dflash2_selector_ws_elems(int slots, int steps, int k) {
+  return static_cast<size_t>(slots) * static_cast<size_t>(steps) * static_cast<size_t>(k) * static_cast<size_t>(k);
+}
+// Whether the two launches' shared memory fits a walk of this shape. A
+// caller keeps dflash2_selector_walk, a slot at a time, for one that does not.
+bool dflash2_selector_walk_slots_fits(int steps, int k, int rank);
+void dflash2_selector_walk_slots(const Dflash2SelectorSlots& slots, int n_slots, const uint16_t* pred_cb,
+                                 const uint16_t* succ_cb, int steps, int k, int rank, float* ws,
+                                 cudaStream_t stream, float unary_softcap = 0.0f, float score_softcap = 0.0f,
+                                 float conf_bias = 0.0f, float conf_slope = 1.0f);
 
 // Draw from an already conditioned top-K row, or take its greedy maximum.
 // Uses the selector walk's truncation, keyed RNG and exact proposal masses.

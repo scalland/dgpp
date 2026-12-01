@@ -5,6 +5,260 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- **Inkling 2 Mini decode, kernel by kernel.** A pass of eight rows ran
+  about 1,500 kernels, and a per-class account of the pass showed which of
+  them held memory round trips in series or asked memory for less than a
+  line at a time. Every change below is bit for bit the kernel it replaces,
+  and the forty one-request answers of the eight-kind chat set are the
+  same text.
+  - *Routed experts.* The NVFP4 register kernel asked memory for half a
+    128-byte line of eight rows an instruction. The memory system serves a
+    request per instruction and line, so half lines stream 207 GB/s where
+    whole lines stream 222. The two lane groups of a row pair now load one
+    row's line together: a pair of launches on thirty experts at eight rows
+    takes 616 us where it took 660. A launch of 17 to 32 rows runs a 32-row
+    tile and copies only the activation slabs its segment reaches. The MXFP8
+    experts have the same register form, and it reads the checkpoint's
+    exponent byte per 32 codes where the tile kernel reads a float (1,187 to
+    1,002 us a pair at eight rows). The bytes are resident beside the float
+    scales, 127 MB on one node, and the resident image's format is 2.
+  - *The expert stage's bookkeeping.* The quantizers' rounding helper
+    compiled to divergent branches and kept its candidates in local memory.
+    As selects on registers the NVFP4 quantizer takes 3.7 us where it took
+    7.5 and the MXFP8 requantizer 2.3 where it took 25.6. The five launches
+    that built the route tables are one (2.7 us where they took 9.7), and
+    the ordered accumulation loads a token's eight expert values first.
+  - *Attention.* The partial kernel brings a tile's keys and values as one
+    flight of `cp.async`, the finish kernels issue their loads together, the
+    query finish and the relative bias share a launch, and the combine forms
+    each split's weight once a block: 50 us a visit where the four launches
+    took 71.
+  - *The loop's controllers and mixes.* The rank projection and the gains
+    of a looped visit have kernels of their own that bring whole lines by
+    `cp.async`, the mix reads its sources once through shared memory, and
+    the destination and message mixes share a launch: a looped visit's
+    eleven small launches take 64 us where they took 132.
+  - *The draft.* The selector runs one block a request and step for every
+    request of a pass (35 us where four requests took 710), and the head
+    screen multiplies its 8-bit codes on the integer tensor cores.
+  - *Above eight rows.* The dense projections left the 12-bit packed form
+    at nine rows and read BF16 at about 177 GB/s. The packed tensor-core
+    form stages its activations by `cp.async` one window ahead, runs four
+    warps a block from 17 rows and takes the query, key and value
+    projections of a visit in one launch: 215 us a visit at 24 rows where
+    the four launches took 312. The controllers' rank projections share a
+    launch with a ring of windows in flight (49 us a looped visit where
+    they took 189), the staged mix serves up to 32 rows, and the batched
+    router stages its chunks by `cp.async` (16 us where it took 31).
+  - *The cold prompt.* The ring store decided for every element whether its
+    row stores, though only the last 16 rows of a run do. It decides once a
+    row from 129 rows up: 14 us a launch of 4,096 rows where it took 194.
+  The templates' schedule constants are the pass times measured on the new
+  kernels (a pass that verifies nothing and one that verifies the block:
+  28.5 and 50.5 ms on one node, 18.1 and 31.5 on two, 13.0 and 21.0 on four).
+  The campaigns of 2026-11-29 on the three templates: decode at one request,
+  by class, 56.1 to 89.0 tok/s on one node (50.6 to 80.7 before), 96.2 to 153.7
+  on two (84.9 to 133.3) and 138.4 to 255.4 on four (114.5 to 208.8), at eight
+  requests 187.8 to 258.8, 303.5 to 420.1 and 458.1 to 619.5 (154.7 to 224.9,
+  243.7 to 366.7, 363.6 to 539.4), and a cold 32K prompt in 10.52, 8.86 and
+  8.51 s (10.86, 9.02, 8.66).
+  With 64K tokens of context and more the three templates now decode faster
+  than the bundled draft's rows did (one node at 64K: 60.5 tok/s against
+  59.6, four nodes at 128K: 136.3 against 107.3), and at 32K they are 4 to
+  12 % behind them (one node: 66.9 against 70.0).
+
+- **A DFlash2 draft model for Inkling 2 Mini** (`engine.dflash_model` with
+  `mtp: false`, for example `incoai/Inkling-2-Mini-DFlash2`). The release's
+  bundled draft commits 3.5 tokens a pass on a set of forty chat prompts of
+  eight kinds and 2.2 on its prose; a DFlash2 draft trained for the release
+  commits 4.9 and 4.2 for the same verify rows. The Inkling 2 model now
+  hosts that draft on the shared block drafter: it feeds the draft the four
+  states the bundled draft taps (the entries of visits 5, 23 and 41 and the
+  final-norm output), so the target's passes do not change and the forty
+  answers are the same text with either draft. The drafter takes the
+  target's embedding norm for a block's inputs and a draft configuration's
+  `final_logit_softcapping` with `selector_softcap_mode`, which place the
+  target's logit cap before or after the selector's correction.
+  `mtp_schedule` reads the selector's confidence, and `draft_head: "screen"`
+  and `dflash_weights: "fp8"` apply. On one node with only the draft changed,
+  one request went from 65.2 to 83.8 tok/s as the mean of the eight kinds and
+  four requests together from 115.6 to 148.9. The draft's greedy transcript
+  is the plain one on the release weights at worlds 1, 2 and 4 on a loopback
+  bus.
+
+- **The Inkling 2 Mini templates serve the DFlash2 draft.** The one-, two-
+  and four-node templates name `incoai/Inkling-2-Mini-DFlash2` with
+  `dflash_weights: "fp8"` and `draft_head: "screen"` in place of the bundled
+  draft, and their schedule constants are the pass times measured with it on
+  each world (a pass that verifies nothing and one that verifies the block:
+  31.8 and 57.8 ms on one node, 20.7 and 36.9 on two, 15.3 and 25.1 on four).
+  Every rank loads its slice of the draft, so the draft checkpoint has to be
+  in every node's Hugging Face cache. A token of context takes 212 KiB of
+  cache on one node where it took 204, because the draft keeps five planes
+  where the bundled one keeps three. The loop guidance template keeps the
+  bundled draft. `engine.mtp: true` with `mtp_depth: 7` in place of
+  `dflash_model` still serves the bundled draft. The campaigns of 2026-11-29
+  on the three templates: decode at one request, by class, 50.6 to 80.7
+  tok/s on one node where the bundled draft measured 40.2 to 63.7, 84.9 to
+  133.3 on two (56.1 to 104.5) and 114.5 to 208.8 on four (90.2 to 151.4),
+  and at eight requests 154.7 to 224.9, 243.7 to 366.7 and 363.6 to 539.4.
+  The long-context probe goes the other way in one band: with 32K and 64K
+  tokens of context it decodes 13 to 24 % slower than with the bundled
+  draft (one node at 32K: 57.1 tok/s against 70.0), because the DFlash2
+  draft reads the last 2,048 positions and the bundled draft has a layer
+  over the whole context. With an empty context and from 256K it is faster.
+
+- **Inkling 2 decode launches a visit's small products together.** A decode
+  pass of up to eight rows launched every attention projection and every
+  controller stage on its own: the query, key and value projections as three
+  packed GEMV launches, and the three controllers of a looped visit as twelve
+  (a pair norm, a rank projection, the gains and a blend each). The
+  projections of a visit now share one launch and the three controllers four,
+  each block running one product's work, so every output is the bits of its
+  own launch (`IGemm::matmul_group`, the packed GEMV's multi-problem launch at
+  five to eight rows, `ink2_pair_norm_group`, `ink2_blend_norm_group`). The
+  mix kernel reduces every source's norm and dot behind one barrier instead
+  of a barrier pair a value, in the same order. All forty one-request answers
+  of the eight-kind chat set are the same text as before. On the template
+  with the bundled draft a pass went from 32.3 to 30.7 ms on two nodes and
+  from 22.4 to 20.7 on four.
+
+- **The NVFP4 register kernel takes the four-node expert slice.** The
+  register form of the decode expert kernel took widths of whole 64-k stages,
+  which left the four-rank slice of Inkling 2's expert width, 288, on the
+  tile kernel. A lane loads its 16-byte chunk of a window whole or not at
+  all, so the form now takes every width of whole 32-k chunks and stops at
+  the row's last step. `inkling2_kernels_test` holds it to the reference tile
+  kernel bit for bit at 96, 160, 288, 576 and 2,304.
+
+- **The Inkling 2 prefill attention kernel at twice its rate.** The kernel
+  ran at 11 TFLOP/s on a windowed layer and 20 on a global one, a fraction of
+  what the tensor cores give, because of how it asked for its operands. It
+  read the relative bias entry by entry from the table, two bytes a lane
+  from sixteen different lines an instruction, and on a windowed layer those
+  reads were half the launch. It divided in 64 bits for every staged
+  vector's page, scattered the values into a transposed tile sixteen bits at
+  a time, and held a tile's readers on its loads. A tile's keys, values and
+  bias entries now arrive by `cp.async` in a three-stage ring with the next
+  tile in flight, the values and keys reach the products by `ldmatrix`, and
+  a lane's query fragments stay in registers. Every output is the old
+  kernel's bit for bit (400 irregular walks compared: several requests a
+  launch, rows without a position, short contexts, several windows, extents
+  and page sizes). 4,096 rows at position 24,576: 4.68 to 2.35 ms at a
+  1,024-token window, 65.2 to 40.2 ms over the whole context. A cold
+  30.7K-token prompt on one node reads in 9.83 s where it took 11.40.
+
+- **Prompts that arrive together read the experts once.** A walk over
+  several short prompts keeps each prompt's projections apart, so a
+  prompt's arithmetic does not depend on its neighbours, and the Inkling 2
+  walk launched the routed experts once per prompt as well: four prompts
+  streamed every expert's weights from memory four times a layer visit. The
+  expert stage is one recipe per row whatever rows share its launches, so
+  it now takes all the walk's reader rows at once. Four prompts of 35 to 55
+  tokens arriving together reach their first tokens after 250 ms of prefill
+  where they took 502, and a prompt of up to 128 tokens read in beside
+  others is the prompt read in alone, bit for bit
+  (`shared_inkling2_group_is_each_prompt_alone`).
+
+- **The NVFP4 decode expert kernel loads its weights into registers.** A
+  decode pass multiplies a few rows against whole expert matrices, so a
+  launch is as fast as its weight bytes arrive, and the tile kernel copied
+  every weight byte into shared memory and read it back four times. That
+  traffic, not memory, set its pace: 171 GB/s where a GEMV's register loads
+  stream 230, the same with 48, 96 or 144 resident blocks. In the register
+  form a lane loads its weight row's codes directly and hands each step's
+  eight bytes to the three lanes that share the row by a warp shuffle. The
+  outputs are the tile kernel's bit for bit (the same ascending chain per
+  element). A launch of the NVFP4 tile kernel with at most 64 rows and no
+  row split takes it, whichever family issues it: about 200 GB/s, and an
+  Inkling 2 pass of eight rows 65.4 to 63.0 ms.
+
+- **The release's activation recipe on DeepSeek-V4.1 prompt rows**
+  (`engine.prefill_activations: native`, on in the DeepSeek-V4.1-Flash-1017
+  template). The checkpoint's reference code quantizes the input of every
+  FP8 and MXFP4 multiply to FP8 with a power-of-two scale per 32 values, and
+  weighs an expert's SwiGLU product by its route before the down
+  projection. Prompt rows now do the same. The routed experts multiply the
+  FP8 activation codes against the MXFP4 weight codes on the GB10's
+  block-scaled tensor-core instruction (`kernels/moe_a8w4.hpp`, FP32
+  accumulation, the release's `fp4_gemm`), and the other multiplies read
+  the rounded values through a rounding kernel in front of the
+  BF16-activation kernels. Against the release's own layer code on
+  the real weights the engine's layer outputs sit closer with the recipe
+  than without it (0.0058 / 0.0032 / 0.0020 / 0.0020 relative L2 on the
+  first four layers against 0.0100 / 0.0036 / 0.0025 / 0.0025) and more rows
+  route to the reference's experts. The quality set reads 158/164, 292/300
+  and 100/100 with the recipe against 156/164, 294/300 and 100/100 without.
+  The shared expert and the attention's dense projections multiply their
+  input's codes against FP8 weights on the instruction's FP8 by FP8 form
+  (the release's `fp8_gemm`).
+  The routed launches run over a list of the tiles that hold rows, because
+  one expert is among the routes of nearly every token in most layers and a
+  grid sized by the longest expert is almost all empty blocks.
+  A cold 33K prompt reads 10.17 s with the recipe against 10.87 s without
+  on four nodes at the template's `index_topk`, and a 2K prompt 1.04 s
+  either way. `engine.prefill_bf16_partials` under the recipe keeps every
+  down row in BF16, the release's rounding point applied to a rank's share
+  of an expert: 9.81 s and 0.95 s. The template turns that key on. On the
+  first 60 HumanEval items, the first 150 GSM8K items and the 100
+  extraction items it reads 58, 147 and 100, against 57, 146 and 100 for
+  BF16 prompt rows.
+  Decode rows, the draft stages and EXL3 packs keep BF16 activations. The key
+  joins the world's settings identity when it is not `bf16`, which gives a
+  Qwen3.8-27B deployment that already set it a new cache binding once.
+
+- **The bus engine parks while a decode window walks.** On the write
+  transport a collective in flight waits only for its own kernel, which
+  stores into a pinned record when its row is staged and again when the
+  fold is written. The engine polled those records at the full clock for the
+  whole decode step. It now parks in `WFET` on the record its last pass
+  found outstanding, for at most 50 µs at a time, and the kernel's store
+  ends the park. A park notices a store about a microsecond later than a
+  poll, and the rows a kernel stages are in every collective's time, so
+  the engine waits for a kernel's start stamp in the park and polls from
+  there to the staged row, the 2.5 to 3 µs the kernel spends copying it.
+  The engine parks only when the walk is all it has, and it stops parking
+  in flights, with a warning, if more than one in 32 of the stores fail to
+  end a park in time. The send transport, the prefill's bulk collectives
+  and CPUs without `WFET` keep polling. Every rank's stop line reports the
+  parks, the late wakes among them and how many posts followed a park
+  (issue #206, from jetnet's patch and measurements).
+
+- **Host waits park on the GB10.** A thread that waits for a word another
+  agent writes no longer polls it at the full clock. On a CPU with `WFET`
+  (the GB10's cores) the serving thread parks on the verdict and confidence
+  sequences the GPU publishes, the bus's waiters park on the words the
+  engine publishes, and the bus engine parks on a kick word whenever it has
+  nothing queued, in flight or live once the decode graphs are captured. A
+  parked thread stays on its core, so the scheduler cannot give the core
+  away, and a hand-off ends the engine's park at once. Other CPUs keep the
+  polling loops. Every rank logs the form it uses at startup and its
+  engine's park count when it stops (issue #203, from jetnet's patch and
+  measurements).
+
+## v0.2.1 — 2026-11-25
+
+- **Loop guidance for Inkling 2 Mini** (`engine.loop_guidance`, after arXiv
+  2610.02185): an optional decoding mode that runs the last six layers a
+  second time for every token, on the states the first pass over the looped
+  core left, and moves a request's logits away from that weaker readout's by
+  the request's strength. The second run has K/V planes and convolution state
+  of its own, so the model's own keys, values and the draft model's inputs do
+  not change, a prefix-cache entry serves every strength, and the output with
+  the draft model on is the output without it. `loop_guidance_strength` is a
+  request field (0 to 2, 0 for the model's own output) whose default is the
+  deployment's `engine.loop_guidance_strength`, reported by `/v1/models`. A
+  deployment without loop guidance refuses a nonzero strength with
+  `loop_guidance_unsupported`. `cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided`
+  is the four-node template with guidance at strength 0.3.
+- The Inkling 2 decode test's first-visit state gate no longer fails on a
+  transcript that meets a router near-tie: rows whose routing differs from
+  the re-forward's, and the rows the MLP convolution carries them into, are
+  counted against a budget of 5 percent of the slots and left out of the
+  state comparison.
+
+## v0.2.0 — 2026-11-24
+
 - **Inkling 2 Mini** (`thinkingmachines/Inkling-2-Mini`, `inkling2_loop`): a
   new family on the shared engine, served as shipped on one, two and four
   nodes. The model is a looped transformer: 24 layers of weights with layers

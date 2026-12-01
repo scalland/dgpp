@@ -63,6 +63,7 @@
 #include "adapters/bus_sum.hpp"
 #include "adapters/sha256.hpp"
 #include "common/bf16_residency.hpp"
+#include "common/cpu_wait.hpp"
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "common/process_memory.hpp"
@@ -91,6 +92,7 @@
 #include "models/flint/config.hpp"
 #include "models/flint/forward.hpp"
 #include "models/inkling2/config.hpp"
+#include "models/inkling2/draft.hpp"
 #include "models/inkling2/forward.hpp"
 #include "models/glm/fabric_engine.hpp"
 #include "models/glm/forward.hpp"
@@ -364,10 +366,12 @@ struct ServeFamily {
   virtual std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
       int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample,
       const dgpp::text::GrammarVocab* grammar, int prefix_slots) = 0;
-  // The block drafter's checkpoint directory (DFlash2; empty = none).
+  // The block drafter's checkpoint directory (DFlash2; empty = none) and
+  // whether its matrices are converted to FP8 at load (engine.dflash_weights).
   // Called after construction, before plan/build. Families without a
   // drafter refuse it.
-  virtual void set_draft_model(const std::string& dir) {
+  virtual void set_draft_model(const std::string& dir, bool weights_fp8) {
+    (void)weights_fp8;
     if (!dir.empty())
       throw std::invalid_argument(std::string(name()) + ": no block drafter (dflash_model) support");
   }
@@ -580,7 +584,7 @@ struct QwenFamily final : ServeFamily {
   // block draft (session_graph_capture_block_draft/_batch, mirrors and the
   // capture-aware folds) re-hosted in commit 40da8852..0fae644e, so the
   // decode graph records it (block_draft_graph_ok).
-  void set_draft_model(const std::string& dir) override { dflash = dir; }
+  void set_draft_model(const std::string& dir, bool) override { dflash = dir; }
   bool block_draft_graph_ok() const override { return true; }
   void destroy_model() override { model.reset(); }
   size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
@@ -828,6 +832,11 @@ struct Dsv41Family final : ServeFamily {
       throw std::invalid_argument(
           "the EXL3 pack ships no Engram tables: set engine.engram_source to the base release "
           "(deepseek-ai/DeepSeek-V4.1-Flash-1017) whose shards hold them (docs/deepseek_v41_flash_exl3_plan.md §1.3)");
+    if (cfg.weights_exl3 && dgpp::Dsv41Model::default_prefill_act_native())
+      throw std::invalid_argument(
+          "engine.prefill_activations native is the DeepSeek release's recipe (fp8 activations in front of its fp8 and "
+          "fp4 multiplies); an EXL3 pack's multiplies rotate the activation row and define no such quantization: "
+          "leave the key at bf16 for this pack");
     model = std::make_unique<dgpp::Dsv41Model>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::Dsv41Residency::Resident : dgpp::Dsv41Residency::Streaming, reducer,
@@ -1169,12 +1178,19 @@ struct Inkling2Family final : ServeFamily {
   dgpp::LatentFormat kv_format = dgpp::LatentFormat::kBf16;
   bool native_activations = false;
   std::unique_ptr<dgpp::Inkling2Model> model;
-  Inkling2Family(const std::string& checkpoint, dgpp::LatentFormat fmt, bool native)
+  Inkling2Family(const std::string& checkpoint, dgpp::LatentFormat fmt, bool native,
+                 const dgpp::Inkling2LoopOptions& loop)
       : cfg(dgpp::Inkling2Config::from_checkpoint_dir(checkpoint)), ckpt(checkpoint), kv_format(fmt),
         native_activations(native) {
     if (kv_format != dgpp::LatentFormat::kBf16)
       throw std::invalid_argument(std::string("engine.kv_dtype ") + dgpp::latent_format_name(kv_format) +
                                   " is not implemented for the Inkling 2 K/V cache (bf16)");
+    // The deployment's loop guidance: the memory plan, the cache geometry
+    // and the model all follow the config from here.
+    cfg.apply_loop_options(loop);
+    if (cfg.loop_guidance)
+      DGPP_LOG_INFO("inkling2: loop guidance on: {} reference visits a token beside the model's {}, default strength {}",
+                    cfg.reference_visits(), cfg.num_visits(), cfg.loop_guidance_strength);
   }
   const char* name() const override { return "inkling2_loop"; }
   int64_t vocab_size() const override { return cfg.vocab_size; }
@@ -1191,6 +1207,17 @@ struct Inkling2Family final : ServeFamily {
   size_t lat_slot_bytes(int decode_rows) const override {
     return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.hidden_size) * 2;
   }
+  // engine.dflash_model: a DFlash2 draft checkpoint in place of the bundled
+  // draft model (models/inkling2/draft.hpp). The memory plan, the cache
+  // geometry and the model follow the config from here, and the decode graph
+  // records its block draft as it records the bundled draft's.
+  void set_draft_model(const std::string& dir, bool weights_fp8) override {
+    if (dir.empty()) return;
+    dgpp::inkling2_use_dflash2(cfg, dir, weights_fp8);
+    DGPP_LOG_INFO("inkling2: draft model {} ({} layers, a block of {}, {} weights) in place of the bundled draft model",
+                  dir, cfg.dflash2.num_hidden_layers, cfg.dflash2.block_size, weights_fp8 ? "fp8" : "bf16");
+  }
+  bool block_draft_graph_ok() const override { return true; }
   // engine.mtp runs the bundled draft model: a block of the checkpoint's
   // width every step, of which engine.mtp_schedule may verify fewer rows.
   void check_mtp_depth(int depth) const override {
@@ -1421,7 +1448,7 @@ struct Qwen35Family final : ServeFamily {
         reducer, fabric ? rank : 0,
         fabric ? world_ : 1, slots, decode_rows, fabric && mtp, dflash, kv_format);
   }
-  void set_draft_model(const std::string& dir) override { dflash = dir; }
+  void set_draft_model(const std::string& dir, bool) override { dflash = dir; }
   // The block draft records in this family's capture (the
   // session_graph_capture_block_draft pair, the graph worlds since 2026-10-04,
   // for both the DFlash2 and the DFlash v1 drafter), so the decode graph is a
@@ -1453,14 +1480,18 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
                                          dgpp::LatentFormat kv_format,
                                          const std::optional<dgpp::RopeScaling>& rope_scaling,
                                          bool fp8_head_mma, int index_topk, int candidate_topk_blocks,
-                                         int candidate_block_size, const std::string& activations) {
+                                         int candidate_block_size, const std::string& activations,
+                                         const dgpp::Inkling2LoopOptions& loop) {
   const dgpp::ModelArchitecture arch =
       dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
   if (activations != "bf16" && activations != "native")
     throw std::invalid_argument("engine.activations must be bf16 or native");
-  if (activations == "native" && arch != dgpp::ModelArchitecture::MinimaxM3 &&
-      arch != dgpp::ModelArchitecture::Inkling2Loop)
-    throw std::invalid_argument("engine.activations native is supported only for MiniMax and Inkling 2");
+  // Loop guidance is a looped family's: no other family runs its layers more
+  // than once, so a key that names it there is a misconfiguration.
+  if (arch != dgpp::ModelArchitecture::Inkling2Loop && (loop.guidance || loop.strength != 0.0f))
+    throw std::invalid_argument(
+        "engine.loop_guidance* are the looped family's (inkling2_loop); this checkpoint's family runs every layer "
+        "once");
   if (arch == dgpp::ModelArchitecture::DeepseekV41)
     return std::make_unique<Dsv41Family>(ckpt, index_topk, candidate_topk_blocks, candidate_block_size);
   // The index budget is the DeepSeek-V4.1 indexer's: no other family has a
@@ -1476,7 +1507,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
   if (arch == dgpp::ModelArchitecture::MinimaxM3)
     return std::make_unique<MinimaxFamily>(ckpt, kv_format, activations == "native");
   if (arch == dgpp::ModelArchitecture::Inkling2Loop)
-    return std::make_unique<Inkling2Family>(ckpt, kv_format, activations == "native");
+    return std::make_unique<Inkling2Family>(ckpt, kv_format, activations == "native", loop);
   if (arch == dgpp::ModelArchitecture::Qwen4Exp)
     return std::make_unique<QwenFamily>(ckpt, rope_scaling, fp8_head_mma, kv_format);
   if (arch == dgpp::ModelArchitecture::Qwen3_5)
@@ -1865,6 +1896,9 @@ int main(int argc, char** argv) {
     }
   }
   DGPP_LOG_INFO("dgpp-serve {} (git {})", DGPP_VERSION, DGPP_GIT_SHA);
+  DGPP_LOG_INFO("host waits: {}", dgpp::cpu_wait::supported()
+                                      ? "park on the awaited word (WFET)"
+                                      : "poll (this CPU has no WFET)");
 
   static constexpr const char* kUsage =
       "usage: dgpp-serve --config CLUSTER.json --rank R | --model ORG/NAME | --checkpoint-dir DIR\n"
@@ -2042,6 +2076,9 @@ int main(int argc, char** argv) {
   bool prefill_fp8_per_tensor = false;  // the Qwen3.8-27B per-tensor prefill recipe (opt-in)
   std::string prefill_activations = "bf16";  // "native": the checkpoint's activation recipe on prefill rows
   std::string activations = "bf16";  // MiniMax target: every row, including decode
+  // Inkling 2's loop guidance (engine.loop_guidance*).
+  bool loop_guidance = false;
+  float loop_guidance_strength = 0.0f;
   std::string prefill_attention = "bf16";    // Qwen3.5 / Flash-Next attention over an fp8 pool
   std::string decode_attention = "bf16";     // Flash-Next QSA: bf16 or native fp8 compute
   std::string expert_gemm = "wide";         // the packed expert GEMM's form and companions (engine.expert_*)
@@ -2210,6 +2247,8 @@ int main(int argc, char** argv) {
     prefill_fp8_per_tensor = e.prefill_fp8_per_tensor;
     prefill_activations = e.prefill_activations;
     activations = e.activations;
+    loop_guidance = e.loop_guidance;
+    loop_guidance_strength = static_cast<float>(e.loop_guidance_strength);
     prefill_attention = e.prefill_attention;
     decode_attention = e.decode_attention;
     expert_gemm = e.expert_gemm;
@@ -2744,7 +2783,11 @@ int main(int argc, char** argv) {
                    : std::string("off")) +
            (nvme_cache_reuse_binding.empty() ? std::string()
                                              : " nvme_reuse=" + nvme_cache_reuse_binding) +
-           (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id);
+           (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id) +
+           // Prefill rows computed under the checkpoint's activation recipe
+           // are not the BF16 chain's rows: the recipe is part of the
+           // world's identity (and of what a cache binding names).
+           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations);
   };
   // Dory1.0-4B is a one-rank family (the reference refuses
   // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
@@ -2808,6 +2851,8 @@ int main(int argc, char** argv) {
         ws.prefill_fp8_per_tensor = prefill_fp8_per_tensor;
         ws.prefill_activations = prefill_activations;
         ws.activations = activations;
+        ws.loop_guidance = loop_guidance;
+        ws.loop_guidance_strength = loop_guidance_strength;
         ws.prefill_attention = prefill_attention;
         ws.decode_attention = decode_attention;
         ws.dflash_model = dflash_model;
@@ -2935,6 +2980,9 @@ int main(int argc, char** argv) {
         prefill_fp8_gemm = ws.prefill_fp8_gemm;
         prefill_fp8_per_tensor = ws.prefill_fp8_per_tensor;
         activations = ws.activations;
+        prefill_activations = ws.prefill_activations;
+        loop_guidance = ws.loop_guidance;
+        loop_guidance_strength = ws.loop_guidance_strength;
         prefill_attention = ws.prefill_attention;
         decode_attention = ws.decode_attention;
         dflash_model = ws.dflash_model;
@@ -3218,6 +3266,7 @@ int main(int argc, char** argv) {
   dgpp::Qwen35Model::set_dense_weights_fp8(dense_weights == "fp8");
   // The checkpoint's activation recipe on prefill rows (engine.prefill_activations).
   dgpp::Qwen35Model::set_native_activations(prefill_activations == "native");
+  dgpp::Dsv41Model::set_default_prefill_act_native(prefill_activations == "native");
   // The prefill attention's arithmetic on the fp8 pool (engine.prefill_attention).
   dgpp::Qwen35Model::set_fp8_attention(prefill_attention == "fp8");
   dgpp::QwenModel::set_native_attention(prefill_attention == "fp8", decode_attention == "fp8");
@@ -3493,9 +3542,12 @@ int main(int argc, char** argv) {
     const auto t_boot = std::chrono::steady_clock::now();
     // The family from config.json's architecture (loaders/architecture.hpp):
     // everything below the engine interface comes from it.
+    dgpp::Inkling2LoopOptions loop_options;
+    loop_options.guidance = loop_guidance;
+    loop_options.strength = loop_guidance_strength;
     std::unique_ptr<ServeFamily> family =
         make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
-                    candidate_block_size, activations);
+                    candidate_block_size, activations, loop_options);
     if (runtime_adapters) {
       const auto* glm = dynamic_cast<GlmDsaFamily*>(family.get());
       if (!glm) throw std::runtime_error("runtime adapter requires GLM DSA");
@@ -3522,7 +3574,7 @@ int main(int argc, char** argv) {
     }
     if (!dflash_dir.empty()) {
       try {
-        family->set_draft_model(dflash_dir);
+        family->set_draft_model(dflash_dir, dflash_weights == "fp8");
       } catch (const std::exception& e) {
         DGPP_LOG_ERROR("{}", e.what());
         return 2;
@@ -3649,9 +3701,10 @@ int main(int argc, char** argv) {
                     decode_attention, family->name());
       return 2;
     }
-    if (prefill_activations != "bf16" && std::string(family->name()) != "qwen3_5") {
-      DGPP_LOG_ERROR("serve: engine.prefill_activations {} is the Qwen3.5 family's lever (the checkpoint's activation "
-                     "recipe on prefill rows); the {} family's prefill chain has its own keys",
+    if (prefill_activations != "bf16" && std::string(family->name()) != "qwen3_5" &&
+        std::string(family->name()) != "deepseek_v41") {
+      DGPP_LOG_ERROR("serve: engine.prefill_activations {} is the Qwen3.5 and DeepSeek-V4.1 families' lever (the "
+                     "checkpoint's activation recipe on prefill rows); the {} family's prefill chain has its own keys",
                      prefill_activations, family->name());
       return 2;
     }
@@ -3724,6 +3777,8 @@ int main(int argc, char** argv) {
       sampling_defaults.repetition_penalty = *repetition_penalty;
     if (frequency_penalty) sampling_defaults.frequency_penalty = *frequency_penalty;
     if (presence_penalty) sampling_defaults.presence_penalty = *presence_penalty;
+    // A deployment with loop guidance gives a request that names no strength its own.
+    if (loop_guidance) sampling_defaults.loop_guidance = loop_guidance_strength;
     try {
       dgpp::sample::validate_params(sampling_defaults);
     } catch (const std::invalid_argument& e) {

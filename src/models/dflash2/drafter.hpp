@@ -69,6 +69,12 @@ struct DFlash2Host {
   std::function<Plane(int l)> plane = nullptr;
   std::function<int64_t(int req)> session_position = nullptr;  // the committed end (-1: closed)
   const uint16_t* embed = nullptr;                 // the target's embedding table
+  // A target that normalizes its embeddings before the first layer (Inkling
+  // 2): the weight [hidden] and epsilon of that norm. A DFlash2 block's rows
+  // are the target's input rows, so they take the same norm. Null: the table's
+  // rows as they are.
+  const uint16_t* embed_norm = nullptr;
+  float embed_norm_eps = 1e-6f;
   // The drafter's block GEMMs on the target's gemm object (the row
   // envelope is the family's configure call).
   CublasLtGemm* gemm = nullptr;
@@ -82,6 +88,14 @@ struct DFlash2Host {
   // product (the selector walk reads the top-K off it): the family's
   // served-head dispatch, with or without its draft screen.
   std::function<void(const uint16_t* hidden, float* out, int rows)> head;
+  // Optional. The same rows' top-K straight into ids [rows][k] and scores
+  // [rows][k] (descending score, ties to the lower id), without the head
+  // rows: a family whose screened head goes from its candidate blocks to the
+  // top-K sets it. It returns false when it did not take the call, and the
+  // drafter then runs `head` and its own top-K. What it writes is that
+  // top-K's result bit for bit. Read on the selector's path only: the
+  // MiniMax and Inkling 2 backbones read the head rows themselves.
+  std::function<bool(const uint16_t* hidden, int rows, int k, int32_t* ids, float* scores)> head_topk = nullptr;
   // Inkling 2: the recurrent head reads a feature of the last committed
   // position. The family keeps one such row per position where its own
   // positional state lives (rollback and prefix snapshots then cover it):
@@ -170,9 +184,12 @@ class DFlash2Drafter {
   const int32_t* drafts_host(int req) const;
   const int32_t* candidates_host(int req) const;
   const float* confidence() const { return df_conf_; }
-  // Inkling 2: the acceptance estimate's fit over a proposal's softmax mass
-  // among its step's candidates (kernels/inkling2_draft.hpp). A calibration
-  // run sets the identity (0, 1) before any capture to record the raw logit.
+  // The acceptance estimate's fit over a proposal's softmax mass among its
+  // step's candidates: confidence = bias + slope * logit(mass). Inkling 2's
+  // bundled draft starts from its measured fit (kernels/inkling2_draft.hpp),
+  // a DFlash2 selector from the identity until its host sets one. A
+  // calibration run sets the identity (0, 1) before any capture to record
+  // the raw logit.
   void set_confidence_fit(float bias, float slope) { conf_fit_ = Ink2DraftConfidenceFit{bias, slope}; }
   // Inkling 2: the recurrent head's stop floors, one pinned cell per request
   // (null for another backbone). A pass reads the cell of its first request
@@ -258,6 +275,7 @@ class DFlash2Drafter {
   void* df_topk_ws_ = nullptr;
   size_t df_topk_ws_bytes_ = 0;
   float* df_hidden32_ = nullptr;  // [BR, rank] the selector's hidden projection
+  float* df_sel_ws_ = nullptr;    // [df_batch_][drafts][top_k x top_k] the selector's step tables
   int32_t* df_ids_ = nullptr;     // [BR, top_k]
   float* df_sc_ = nullptr;        // [BR, top_k]
   int32_t* df_tok_ = nullptr;     // [df_batch_ * drafts] the proposals
@@ -273,7 +291,7 @@ class DFlash2Drafter {
   int32_t* df_tok_h_ = nullptr;     // pinned readback
   int64_t* df_io64_h_ = nullptr;    // pinned staging: [2][df_batch_ * QR]
   float* df_conf_ = nullptr;        // [max_requests][drafts]
-  Ink2DraftConfidenceFit conf_fit_;  // the Inkling 2 estimate's calibration
+  Ink2DraftConfidenceFit conf_fit_;  // the acceptance estimate's calibration
   // Inkling 2: the tapped states of a target run, and the recurrent head.
   uint16_t* df_taps_ = nullptr;     // [taps][max_tokens, H]
   uint16_t* df_frnn_ = nullptr;     // [df_batch_, H] each slot's context feature
